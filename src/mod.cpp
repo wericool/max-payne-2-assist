@@ -7,15 +7,19 @@
 #include <cstring>
 #include <cstdio>
 #include <string_view>
+#include <vector>
+#include <unordered_map>
 
 #include "settings.hpp"
 #include "game_panel.hpp"
+#include "silhouette.hpp"
+#include "arcade.hpp"
 
 namespace {
 using Byte = unsigned char;
-struct Vec { float x, y, z; };
+using Vec = Arcade::Vec;
 struct Matrix { Vec row[4]; };
-struct Point { float x, y; };
+using Silhouette::Point;
 struct Vertex { float x, y, z, rhw; DWORD color; };
 struct Viewport { DWORD x, y, width, height; float nearZ, farZ; };
 
@@ -65,15 +69,16 @@ bool diagnostic, menuOpen, insertWasDown, mouseDown, mouseClicked;
 int draggedRangeRow = -1;
 int menuRow;
 AssistPanel::Tab menuTab = AssistPanel::Tab::enemies;
-Point menuCursor{};
-bool enemyEspActive() { return settings.boxes || settings.skeleton || settings.head || settings.health; }
+Point menuCursor{float(AssistPanel::width / 2), float(AssistPanel::firstRowTop + 16)};
+bool enemyEspActive() { return settings.boxes || settings.skeleton || settings.head || settings.health || settings.outline; }
 bool itemEspActive() { return settings.painkillers || settings.ammo || settings.weapons || settings.explosives; }
 bool espActive() { return enemyEspActive() || itemEspActive(); }
 wchar_t profilePath[MAX_PATH];
 AssistPanel::Panel panel;
-constexpr DWORD boxColors[] = {0xffff524e, 0xff53e3d4, 0xffffd15c};
-constexpr DWORD boneColors[] = {0xffffb166, 0xffa9fff3, 0xfffff0a5};
 DWORD playerSeen;
+void* playerCharacter;
+void* weaponOwner;
+std::array<void*, 2> playerHands;
 Vec playerPosition{};
 unsigned shotCount;
 wchar_t logFile[MAX_PATH];
@@ -88,23 +93,36 @@ constexpr const char* boneNames[] = {
 constexpr int parents[] = {-1, 0, 1, 2, 2, 4, 5, 2, 7, 8, 0, 10, 11, 0, 13, 14};
 constexpr size_t boneCount = std::size(boneNames);
 
-// The convex collision shape associated with the animated head bone.
-constexpr size_t maxHeadVertices = 256;
-struct HeadMesh {
-    std::array<Vec, maxHeadVertices> world;
-    int count;
-};
-
 struct Target {
     void* id;
     DWORD seen;
     Vec head, feet;
-    HeadMesh headMesh;
     std::array<Vec, boneCount> bones;
     unsigned validBones;
 };
 std::array<Target, 256> targets;
-enum class ItemKind { painkiller, ammo, weapon, explosive, unknown };
+Arcade::Effects effects;
+struct PaperPiece { Point position; float size, angle; DWORD color; };
+std::array<PaperPiece, Arcade::burstLimit * Arcade::piecesPerBurst> paper;
+unsigned paperCount;
+bool playerRecent(DWORD now) { return playerSeen && now - playerSeen <= 350; }
+bool showsEffects(DWORD now) {
+    return playerRecent(now) && settings.confetti && paperCount;
+}
+void resetModelStyles();
+void restoreHeldWeapons();
+namespace MiniPlayer { void reset(void* owner); }
+void resetLevelEffects() {
+    MiniPlayer::reset(playerCharacter);
+    weaponOwner = nullptr;
+    restoreHeldWeapons();
+    playerHands = {};
+    resetModelStyles();
+    playerCharacter = nullptr;
+    for (auto& target : targets) target.id = nullptr;
+    effects = {};
+    paperCount = playerSeen = 0;
+}
 enum class Icon { health, ammo, weapon, blast, canister, barrel, cylinder, crate, tank, monitor,
                   grenade, molotov, melee, beretta, berettaDual, desertEagle, desertEagleDual,
                   sawedOff, shotgun, striker, ingram, ingramDual, mp5, carbine, kalashnikov, sniper, dragunov };
@@ -119,8 +137,9 @@ size_t itemCount, itemMarkerCount;
 DWORD itemsSeen;
 std::array<unsigned, 4> projectedItems;
 
-std::array<Vertex, (targets.size() * (boneCount + 4 + maxHeadVertices) + itemCapacity * 24) * 2> lines;
-std::array<Vertex, targets.size() * 12 + itemCapacity * 6> healthVertices;
+std::array<Vertex, (targets.size() * (boneCount + 4 + Silhouette::maxVertices) + itemCapacity * 24) * 2> lines;
+std::array<Vertex, targets.size() * 12> healthVertices;
+std::vector<Silhouette::Segment> outlineEdges;
 unsigned lineVertices, barVertices;
 unsigned projectedTargets, projectedBones, projectedHeads, projectedHealth;
 
@@ -133,6 +152,9 @@ void log(const char* message) {
     WriteFile(file, message, static_cast<DWORD>(std::strlen(message)), &count, nullptr);
     CloseHandle(file);
 }
+
+Vec transform(const Matrix& m, const Vec& v);
+#include "mini_player.inl"
 
 struct LegacyString {
     DWORD allocator;
@@ -315,11 +337,13 @@ void __fastcall createLevelProjectile(void* self, void*, void* message, void* ro
 }
 
 void __fastcall unloadLevelProjectiles(void* self, void*) {
+    resetLevelEffects();
     detonatedExplosives.fill(nullptr);
     originalProjectileUnload(self);
 }
 
 void __fastcall loadLevelProjectiles(void* self, void*, void* file, const void* rooms, const void* materials) {
+    resetLevelEffects();
     detonatedExplosives.fill(nullptr);
     originalProjectileLoad(self, file, rooms, materials);
 }
@@ -415,48 +439,276 @@ void captureBones(void* character, Target& target) {
     }
 }
 
-void captureHeadMesh(void* character, HeadMesh& mesh) {
+void addLine(Point a, Point b, DWORD color);
+
+// The D3D8 driver asks each skinned mesh for a read-only list of bone matrices.
+// The campaign continues to use its original palette for animation, attachments and physics.
+struct Palette { DWORD allocator; const Matrix** begin; const Matrix** end; const Matrix** capacity; };
+using GetPalette = const Palette*(__thiscall*)(void*);
+using CountBones = int(__thiscall*)(void*);
+using BoneAt = const Matrix*(__thiscall*)(void*, int);
+using ObjectAt = void*(__thiscall*)(void*, int);
+GetPalette originalPalette;
+struct ModelStyle {
+    const Matrix* key{};
+    struct Anchor { int index{}; Vec rest{}; };
+    int count{};
+    Anchor first{}, second{};
+    void* animation{};
+    DWORD seen{};
+    bool ready{};
+    Matrix changedHead{};
+    std::array<const Matrix*, 256> pointers{};
+    Palette view{};
+};
+std::array<ModelStyle, targets.size()+1> styles;
+std::unordered_map<const Matrix*, ModelStyle*> styleForPalette;
+std::array<Matrix, 256> miniPose;
+void forgetStyle(ModelStyle& style) {
+    if (style.key) styleForPalette.erase(style.key);
+    style.key = nullptr;
+    style.ready = false;
+}
+void resetModelStyles() {
+    styleForPalette.clear();
+    for (auto& style : styles) style.key = nullptr;
+}
+Matrix scaledMatrix(Matrix matrix, Vec pivot, float scale) {
+    for (auto& row : matrix.row) row = {row.x*scale, row.y*scale, row.z*scale};
+    auto& p = matrix.row[3];
+    p = {p.x+(1-scale)*pivot.x, p.y+(1-scale)*pivot.y, p.z+(1-scale)*pivot.z};
+    return matrix;
+}
+const Palette* __fastcall renderPalette(void* mesh, void*) {
+    const Palette* native = originalPalette(mesh);
+    if ((!settings.bigHeads && MiniPlayer::scale == 1.f) || !native || !native->begin || native->begin == native->end)
+        return native;
+    const auto found = styleForPalette.find(native->begin[0]);
+    if (found == styleForPalette.end()) return native;
+    auto& style = *found->second;
+    const bool mini = &style == &styles.back();
+    if (!(mini ? MiniPlayer::scale != 1.f : settings.bigHeads) || native->end-native->begin != style.count ||
+        GetTickCount()-style.seen > 350) return native;
+    if (!style.ready) {
+        const auto anchorPoint = [&](const ModelStyle::Anchor& anchor) {
+            return transform(*native->begin[anchor.index], anchor.rest);
+        };
+        if (!native->begin[style.first.index] || !native->begin[style.second.index]) return native;
+        const Vec a = anchorPoint(style.first), b = anchorPoint(style.second);
+        const Vec pivot{(a.x+b.x)*.5f,(a.y+b.y)*.5f,(a.z+b.z)*.5f};
+        if (!std::isfinite(pivot.x) || !std::isfinite(pivot.y) || !std::isfinite(pivot.z)) return native;
+        for (int i = 0; i < style.count; ++i) {
+            const Matrix* original = native->begin[i];
+            if (!original) return native;
+            style.pointers[i] = original;
+            if (mini || i == style.first.index) {
+                Matrix& output = mini ? miniPose[i] : style.changedHead;
+                output = scaledMatrix(*original, pivot, mini ? MiniPlayer::scale : 1.85f);
+                style.pointers[i] = &output;
+            }
+        }
+        auto first = style.pointers.data();
+        style.view = {native->allocator, first, first+style.count, first+style.count};
+        style.ready = true;
+        if (diagnostic) {
+            static bool seenMini, seenHead;
+            bool& reported = mini ? seenMini : seenHead;
+            if (!reported) {
+                char message[144];
+                sprintf_s(message, "%s mesh drawn: %d bones, local pivot %.3f %.3f %.3f\r\n",
+                    mini ? "Mini player" : "Large enemy head", style.count, pivot.x, pivot.y, pivot.z);
+                log(message);
+            }
+            reported = true;
+        }
+    }
+    return &style.view;
+}
+// The KF2 palette starts from each bone's inverse bind matrix. Solve for the mesh-space
+// point it maps to zero, then the live palette maps that same point to the displayed joint.
+bool bindOrigin(const Matrix& inverse, Vec& origin) {
+    const auto cross = [](Vec a, Vec b) {
+        return Vec{a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x};
+    };
+    const auto dot = [](Vec a, Vec b) { return a.x*b.x+a.y*b.y+a.z*b.z; };
+    const auto& r = inverse.row;
+    const Vec u=cross(r[1],r[2]), v=cross(r[2],r[0]), w=cross(r[0],r[1]);
+    const float determinant = dot(r[0],u);
+    if (!std::isfinite(determinant) || std::abs(determinant)<1e-6f) return false;
+    origin = {-dot(r[3],u)/determinant,-dot(r[3],v)/determinant,-dot(r[3],w)/determinant};
+    return std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z);
+}
+void styleModel(void* owner, ModelStyle& style, bool miniature, DWORD now) {
+    void* anim = field<void*>(owner, 0x404);
+    if (!anim || !field<void*>(anim, 0x11d)) return;
+    const int count = at<CountBones>(kf2, 0x1d040)(anim);
+    if (count < 1 || count > 256) return;
+    const Matrix* key = at<BoneAt>(kf2, 0x1dab0)(anim, 0);
+    if (style.key != key || style.animation != anim || style.count != count) {
+        forgetStyle(style);
+        const auto bind = field<const Matrix*>(anim, 0x12d);
+        if (!key || !bind || field<const Matrix*>(anim, 0x131) - bind != count) return;
+        void* skeleton = at<GetPointer>(kf2, 0x1ca90)(anim);
+        if (!skeleton || vtable<CountBones>(skeleton, 0x64/4)(skeleton) != count) return;
+        const auto boneAnchor = [&](const char* text, ModelStyle::Anchor& out) {
+            LegacyString name{};
+            strcpy_s(name.inlineText, text);
+            name.length = static_cast<unsigned>(std::strlen(text));
+            name.capacity = 15;
+            void* bone = vtable<FindBone>(skeleton, 0xf8/4)(skeleton, &name);
+            if (!bone) return false;
+            const auto boneAt = vtable<ObjectAt>(skeleton, 0x68/4);
+            for (int i = 0; i < count; ++i) {
+                if (boneAt(skeleton, i) == bone) {
+                    out.index = i;
+                    return bindOrigin(bind[i], out.rest);
+                }
+            }
+            return false;
+        };
+        if (!boneAnchor(miniature ? "Bip01 L Foot" : "Bip01 Head", style.first)) return;
+        style.second = style.first;
+        if (miniature && !boneAnchor("Bip01 R Foot", style.second)) return;
+        style.key = key;
+        style.animation = anim;
+        style.count = count;
+        styleForPalette[key] = &style;
+    }
+    style.seen = now;
+    style.ready = false;
+}
+
+using RenderWeapon = void*(__thiscall*)(void*, bool, void*);
+using SetPlacement = void(__thiscall*)(void*, const Matrix*);
+RenderWeapon originalRenderWeapon;
+struct WeaponPose { void* mesh{}; Matrix original{}, shown{}; };
+std::array<WeaponPose, 2> heldPoses;
+Vec weaponFootOffset{};
+
+void __fastcall weaponBone(void* character, void*, const char* name, Matrix* pose) {
+    at<BoneOffset>(gameObjects,0x38920)(character,name,pose);
+    if (MiniPlayer::scale != 1.f && character == weaponOwner)
+        pose->row[3] = MiniPlayer::scaledPoint(pose->row[3],weaponFootOffset);
+}
+
+void restoreHeldWeapons() {
+    for (size_t i = 0; i < heldPoses.size(); ++i) {
+        auto& pose = heldPoses[i];
+        if (pose.mesh && playerHands[i] && field<void*>(playerHands[i], 0x12c) == pose.mesh &&
+            !std::memcmp(&field<Matrix>(pose.mesh, 0x38), &pose.shown, sizeof(Matrix)))
+            at<SetPlacement>(gameObjects, 0x4920)(pose.mesh, &pose.original);
+        pose.mesh = nullptr;
+    }
+}
+
+Vec updateMiniFeet(void* character) {
+    const auto& style = styles.back();
+    weaponOwner = nullptr;
+    if (!style.key || style.animation != field<void*>(character, 0x404)) return playerPosition;
+    Matrix left{}, right{};
+    const auto offset = at<BoneOffset>(gameObjects, 0x38920);
+    offset(character, "Bip01 L Foot", &left);
+    offset(character, "Bip01 R Foot", &right);
+    const auto a=left.row[3], b=right.row[3];
+    weaponFootOffset = {(a.x+b.x)*.5f,(a.y+b.y)*.5f,(a.z+b.z)*.5f};
+    weaponOwner = character;
+    const Matrix& world = *at<GetTransform>(levelRuntime,0x1ab0)(static_cast<Byte*>(character)+0x30);
+    return transform(world,weaponFootOffset);
+}
+void trackHands(void* character) {
+    using WeaponSetAt = void*(__thiscall*)(void*, int);
+    playerHands = {};
+    if (weaponOwner != character) return;
+    void* arsenal = at<GetPointer>(gameObjects, 0xd7d0)(character);
+    if (!arsenal || !field<void*>(arsenal, 8)) return;
+    for (unsigned i = 0; i < playerHands.size(); ++i)
+        playerHands[i] = at<WeaponSetAt>(gameObjects, 0x79ac0)(arsenal, i);
+}
+
+void* __fastcall renderHeldWeapon(void* hand, void*, bool reflected, void* camera) {
+    void* mesh = originalRenderWeapon(hand, reflected, camera);
+    if (!mesh || MiniPlayer::scale == 1.f) return mesh;
+    for (size_t i = 0; i < playerHands.size(); ++i) {
+        if (hand != playerHands[i]) continue;
+        auto& pose = heldPoses[i];
+        pose.mesh = mesh;
+        pose.original = field<Matrix>(mesh, 0x38);
+        // The arsenal already uses the miniature hand position for aiming and firing.
+        pose.shown = scaledMatrix(pose.original, pose.original.row[3], MiniPlayer::scale);
+        at<SetPlacement>(gameObjects, 0x4920)(mesh, &pose.shown);
+        if (diagnostic) {
+            static bool reported;
+            if (!reported) {
+                const Vec grip = pose.shown.row[3];
+                char message[180];
+                sprintf_s(message, "Mini gun grip (%.3f %.3f %.3f), ground %.3f\r\n",
+                    grip.x,grip.y,grip.z,playerPosition.y);
+                log(message);
+            }
+            reported = true;
+        }
+        break;
+    }
+    return mesh;
+}
+
+template<class ProjectPoint>
+void drawCharacterContours(void* character, ProjectPoint project, DWORD color) {
     using GetInt = int(__thiscall*)(void*);
     using GeometryAt = void*(__thiscall*)(void*, int);
     using GeometryBone = const char*(__thiscall*)(void*);
     using WriteTransform = void(__thiscall*)(void*, Matrix*);
     using LocalTransform = void(__thiscall*)(void*, Matrix*, int);
 
-    mesh.count = 0;
     // Same rigid body and validity checks as X_Character::visualizeShootingTargets.
     void* body = field<void*>(character, 0x1a8);
     if (!body || !vtable<GetBool>(body, 0x30 / 4)(body) || !vtable<GetBool>(body, 0x0c / 4)(body)) return;
 
     const int geometryCount = at<GetInt>(physics, 0x1090)(body);
-    if (geometryCount <= 0 || geometryCount > 128) return;
+    if (geometryCount <= 0 || geometryCount > Silhouette::maxParts) return;
 
+    static std::array<Silhouette::Hull, Silhouette::maxParts> parts;
+    std::array<Point, Silhouette::maxVertices> points;
+    int partCount = 0;
+    Matrix bodyWorld{};
+    vtable<WriteTransform>(body, 0x38 / 4)(body, &bodyWorld);
     for (int index = 0; index < geometryCount; ++index) {
         void* geometry = at<GeometryAt>(physics, 0x1590)(body, index);
         if (!geometry) continue;
         // The projectile hit code uses this identifier to resolve the skin's shooting target.
         const char* bone = at<GeometryBone>(physics, 0x50e0)(geometry);
-        if (!bone || _stricmp(bone, "Bip01 Head") != 0) continue;
+        if (!bone || _strnicmp(bone, "Bip01 ", 6) != 0) continue;
+        const bool head = _stricmp(bone, "Bip01 Head") == 0;
+        if (!settings.outline && !head) continue;
         const int count = at<GetInt>(physics, 0x4d20)(geometry);
         const Vec* vertices = at<GetVec>(physics, 0x4d10)(geometry);
-        if (!vertices || count < 3 || count > static_cast<int>(mesh.world.size())) return;
+        if (!vertices || count < 3 || count > Silhouette::maxVertices) continue;
 
-        Matrix bodyWorld{}, local{};
-        vtable<WriteTransform>(body, 0x38 / 4)(body, &bodyWorld);
+        Matrix local{};
         at<LocalTransform>(physics, 0x1c20)(body, &local, index);
+        int projected = 0;
         for (int vertex = 0; vertex < count; ++vertex) {
-            mesh.world[vertex] = transform(bodyWorld, transform(local, vertices[vertex]));
+            const Vec world = transform(bodyWorld, transform(local, vertices[vertex]));
+            if (project(world, points[projected])) ++projected;
         }
-        mesh.count = count;
-        if (diagnostic) {
-            static bool reported;
-            if (!reported) {
-                char message[128];
-                sprintf_s(message, "Bip01 Head collision mesh: %d vertices\r\n", count);
-                log(message);
-                reported = true;
-            }
+        auto& hull = parts[partCount];
+        if (!Silhouette::makeHull(points.data(), projected, hull)) continue;
+        if (settings.head && head) {
+            for (int edge = 0; edge < hull.count; ++edge) addLine(hull.points[edge], hull.points[edge + 1], color);
+            ++projectedHeads;
         }
-        return;
+        if (!settings.outline) return;
+        ++partCount;
+    }
+    Silhouette::exterior(parts, partCount, [](Silhouette::Segment edge) { outlineEdges.push_back(edge); });
+    if (diagnostic && partCount > 0) {
+        static int largest;
+        if (partCount > largest) {
+            largest = partCount;
+            char message[96];
+            sprintf_s(message, "Enemy outline: %d projected hit volumes\r\n", partCount);
+            log(message);
+        }
     }
 }
 
@@ -474,22 +726,71 @@ bool canDrawTarget(void* character) {
         !isDying(character) && currentHealth(character) > 0.0f;
 }
 
-void clearTarget(Target& target) {
-    if (diagnostic && !field<Byte>(target.id, 0x15c) &&
-        (isDying(target.id) || currentHealth(target.id) <= 0.0f)) {
-        log("ESP removed before the final dead flag\r\n");
+void clearTarget(Target& target, DWORD now) {
+    if ((diagnostic || settings.confetti) && now - target.seen <= 350 &&
+        (field<Byte>(target.id, 0x15c) || isDying(target.id) || currentHealth(target.id) <= 0.0f)) {
+        if (settings.confetti && playerRecent(now))
+            effects.fallen(target.feet, now);
+        if (diagnostic && !field<Byte>(target.id, 0x15c)) log("ESP removed before the final dead flag\r\n");
     }
     target.id = nullptr;
 }
 
 void __fastcall destructCharacter(void* character, void*) {
+    if (character == playerCharacter) {
+        weaponOwner = nullptr;
+        MiniPlayer::reset(character);
+        restoreHeldWeapons();
+        playerHands = {};
+        forgetStyle(styles.back());
+        playerCharacter = nullptr;
+        playerSeen = 0;
+    }
     for (auto& target : targets) {
         if (target.id == character) {
+            forgetStyle(styles[&target-targets.data()]);
             target.id = nullptr;
             break;
         }
     }
     originalDestruct(character);
+}
+
+void maintainPlayerHealth(void* character) {
+    const float hp = currentHealth(character);
+    if (!(hp > 0) || isDying(character)) return;
+    const float maximum = at<GetFloat>(gameObjects, 0xda20)(character); // X_Character::getMaximumHealth
+    if (std::isfinite(maximum) && hp < maximum) {
+        using SetHealth = void(__thiscall*)(void*, float);
+        void* properties = at<GetPointer>(gameObjects, 0xdde0)(character);
+        at<SetHealth>(gameObjects, 0x55c70)(properties, maximum);
+    }
+}
+
+void maintainPlayerAmmo(void* character) {
+    using GetInt = int(__thiscall*)(void*);
+    using GetForWeapon = int(__thiscall*)(void*, int);
+    using AddAmmo = void(__thiscall*)(void*, int, int);
+    using Reload = void(__thiscall*)(void*);
+    void* arsenal = at<GetPointer>(gameObjects, 0xd7d0)(character); // X_Character::getWeaponArsenal
+    if (!arsenal || !at<GetBool>(gameObjects, 0x79980)(arsenal)) return; // hasActiveWeaponBeenSet
+    void* weapon = at<GetPointer>(gameObjects, 0x79ce0)(arsenal); // getActiveWeaponSharedDB
+    if (!weapon || at<GetInt>(sharedDb, 0x2fc60)(weapon) <= 0) return; // getClipSize
+    const int weaponId = at<GetInt>(sharedDb, 0x2fc50)(weapon);
+    // The RU campaign's weaponid.h assigns the firearms IDs 1 (Beretta) through 14 (Dragunov).
+    if (weaponId < 1 || weaponId > 14) return;
+    if (settings.infiniteAmmo) {
+        const int capacity = at<GetInt>(sharedDb, 0x2fc70)(weapon); // getPocketSize
+        const int total = at<GetForWeapon>(gameObjects, 0x7a5f0)(arsenal, weaponId); // getWeaponTotalAmmo
+        if (total >= 0 && total < capacity) {
+            at<AddAmmo>(gameObjects, 0x7a530)(arsenal, weaponId, capacity - total);
+        }
+    }
+    if (settings.noReload && !at<GetBool>(gameObjects, 0x79f40)(arsenal) &&
+        at<GetForWeapon>(gameObjects, 0xdf20)(character, weaponId) > 0) {
+        // The arsenal transfers reserve rounds to the active gun(s) without starting an animation.
+        at<Reload>(gameObjects, 0x79ec0)(arsenal);
+    }
 }
 
 void __fastcall postPhysics(void* character, void*, const void* timeUpdate) {
@@ -498,7 +799,22 @@ void __fastcall postPhysics(void* character, void*, const void* timeUpdate) {
     if (isPlayer(character)) {
         if (at<GetBool>(gameObjects, 0xd790)(character)) {
             playerSeen = now;
+            if (playerCharacter && playerCharacter != character) MiniPlayer::reset(nullptr);
+            playerCharacter = character;
             playerPosition = *at<GetVec>(gameObjects, 0xf7a0)(character);
+            const float scale = settings.miniPlayer ? settings.playerPercent / 100.f : 1.f;
+            if (scale != MiniPlayer::scale) {
+                // Rebuild from the game's original hulls so repeated slider changes never compound.
+                MiniPlayer::reset(character);
+                restoreHeldWeapons();
+                weaponOwner = nullptr;
+                MiniPlayer::scale = scale;
+            }
+            if (scale != 1.f) {
+                styleModel(character, styles.back(), true, now);
+                MiniPlayer::update(character,updateMiniFeet(character));
+            }
+            if (settings.autoHeal) maintainPlayerHealth(character);
         }
         return;
     }
@@ -514,27 +830,30 @@ void __fastcall postPhysics(void* character, void*, const void* timeUpdate) {
     }
 
     // Auto-aim eligibility is authored for each character skin and can be changed by the level.
-    if (!enemyEspActive() || !canDrawTarget(character) || !field<void*>(character, 0x404)) {
-        if (slot) clearTarget(*slot);
+    if ((!enemyEspActive() && !settings.confetti && !settings.bigHeads) ||
+        !canDrawTarget(character) || !field<void*>(character, 0x404)) {
+        if (slot) { forgetStyle(styles[slot-targets.data()]); clearTarget(*slot, now); }
         return;
     }
     if (!slot) slot = expired;
     if (!slot) return;
     slot->id = character;
     slot->seen = now;
+    if (settings.bigHeads) styleModel(character, styles[slot-targets.data()], false, now);
     slot->feet = *at<GetVec>(gameObjects, 0xf7a0)(character);
     if (settings.boxes || settings.health) {
         at<HeadPosition>(gameObjects, 0x38e80)(character, &slot->head);
     }
-    if (settings.head) captureHeadMesh(character, slot->headMesh);
-    else slot->headMesh.count = 0;
     if (settings.skeleton) captureBones(character, *slot);
 }
 
 void __fastcall updateWeapons(void* character, void*, const void* timeUpdate, const Matrix* camera) {
     const bool preceding = playerWeaponUpdate;
     playerWeaponUpdate = isPlayer(character);
+    if (playerWeaponUpdate && (heldPoses[0].mesh || heldPoses[1].mesh)) restoreHeldWeapons();
+    if (playerWeaponUpdate && MiniPlayer::scale != 1.f) trackHands(character);
     originalWeapons(character, timeUpdate, camera);
+    if (playerWeaponUpdate && (settings.noReload || settings.infiniteAmmo)) maintainPlayerAmmo(character);
     playerWeaponUpdate = preceding;
 }
 
@@ -564,46 +883,6 @@ void addLine(Point a, Point b, DWORD color) {
     lines[lineVertices++] = {b.x, b.y, 0.0f, 1.0f, color};
 }
 
-// The projected silhouette of a convex mesh is the convex hull of its projected vertices.
-template<class ProjectPoint>
-bool drawHeadSilhouette(const HeadMesh& mesh, ProjectPoint project, DWORD color) {
-    if (mesh.count < 3) return false;
-    std::array<Point, maxHeadVertices> projected;
-    size_t count = 0;
-    for (int index = 0; index < mesh.count; ++index) {
-        Point point;
-        if (project(mesh.world[index], point)) projected[count++] = point;
-    }
-    if (count < 3) return false;
-
-    const auto compare = [](const Point& a, const Point& b) {
-        return a.x == b.x ? a.y < b.y : a.x < b.x;
-    };
-    std::sort(projected.begin(), projected.begin() + count, compare);
-    if (projected[count - 1].x <= 0 || projected[0].x >= 1) return false;
-    const auto cross = [](const Point& a, const Point& b, const Point& c) {
-        return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    };
-    std::array<Point, maxHeadVertices * 2> hull;
-    size_t size = 0;
-    const auto append = [&](const Point& point, size_t minimum) {
-        while (size >= minimum && cross(hull[size - 2], hull[size - 1], point) <= 0) --size;
-        hull[size++] = point;
-    };
-    for (size_t index = 0; index < count; ++index) append(projected[index], 2);
-    const size_t upperMinimum = size + 1;
-    for (size_t index = count - 1; index > 0; --index) append(projected[index - 1], upperMinimum);
-    if (size < 4) return false;
-    bool aboveBottom = false, belowTop = false;
-    for (size_t index = 0; index < size; ++index) {
-        aboveBottom |= hull[index].y < 1;
-        belowTop |= hull[index].y > 0;
-    }
-    if (!aboveBottom || !belowTop) return false;
-    for (size_t index = 1; index < size; ++index) addLine(hull[index - 1], hull[index], color);
-    return true;
-}
-
 void addBarRect(float left, float top, float right, float bottom, DWORD color) {
     if (barVertices + 6 > healthVertices.size()) return;
     const Vertex a{left, top, 0, 1, color}, b{right, top, 0, 1, color};
@@ -618,7 +897,7 @@ void drawHealthBar(float left, float top, float bottom, float aspectScale, float
     const float fillTop = bottom - (bottom - top) * health;
     const auto red = static_cast<DWORD>(235.0f - 170.0f * health);
     const auto green = static_cast<DWORD>(70.0f + 150.0f * health);
-    const DWORD color = 0xff00005au | (red << 16) | (green << 8);
+    const DWORD color = settings.enemyColor(EnemyEsp::health, 0xff00005au | (red << 16) | (green << 8));
     addBarRect(edge, top, right, bottom, 0xff1b1b22);
     addBarRect(edge, fillTop, right, bottom, color);
     ++projectedHealth;
@@ -632,12 +911,16 @@ bool withinEspDistance(const Vec& player, const Vec& target, float limitSquared)
     return x * x + y * y + z * z <= limitSquared;
 }
 
+template<class ProjectPoint> void projectPaper(ProjectPoint project, DWORD now);
+
 void projectTargets(void* camera) {
+    outlineEdges.clear();
     lineVertices = barVertices = projectedTargets = projectedBones = projectedHeads = projectedHealth = 0;
     itemMarkerCount = 0;
     projectedItems.fill(0);
     const DWORD now = GetTickCount();
-    if (!espActive() || !playerSeen || now - playerSeen > 350) return;
+    paperCount = 0;
+    if ((!espActive() && !settings.confetti) || !playerRecent(now)) return;
 
     auto project = at<Project>(graphics, 0x15bd0);
     const float width = field<float>(camera, 0x20c);
@@ -664,19 +947,23 @@ void projectTargets(void* camera) {
             ++projectedItems[static_cast<size_t>(item.kind)];
         }
     }
-    if (!enemyEspActive()) return;
-    const DWORD color = boxColors[settings.color];
+    if (!enemyEspActive() && !settings.confetti) return;
+    const DWORD base = espPalette[settings.baseColor];
+    const DWORD boxColor = settings.enemyColor(EnemyEsp::box, base);
+    const DWORD headColor = settings.enemyColor(EnemyEsp::head, base);
+    const DWORD boneColor = settings.enemyColor(EnemyEsp::bones, base);
     const float limit = static_cast<float>(espDistances[settings.espDistance].meters);
     const float limitSquared = limit * limit;
     for (auto& target : targets) {
         if (!target.id || now - target.seen > 350) continue;
         // Projectiles can finish a target after the post-physics snapshot in the same frame.
         if (!canDrawTarget(target.id)) {
-            clearTarget(target);
+            forgetStyle(styles[&target-targets.data()]);
+            clearTarget(target, now);
             continue;
         }
-        if (!withinEspDistance(playerPosition, target.feet, limitSquared)) continue;
-        if (settings.head && drawHeadSilhouette(target.headMesh, screenPoint, color)) ++projectedHeads;
+        if (!enemyEspActive() || !withinEspDistance(playerPosition, target.feet, limitSquared)) continue;
+        if (settings.outline || settings.head) drawCharacterContours(target.id, screenPoint, headColor);
         Point head{}, feet{};
         if ((settings.boxes || settings.health) && screenPoint(target.head, head) && screenPoint(target.feet, feet)) {
             const float bodyHeight = feet.y - head.y;
@@ -687,10 +974,10 @@ void projectTargets(void* camera) {
             if (bodyHeight >= 0.004f && right > 0 && left < 1 && feet.y > 0 && top < 1) {
                 if (settings.boxes) {
                     ++projectedTargets;
-                    addLine({left, top}, {right, top}, color);
-                    addLine({right, top}, {right, feet.y}, color);
-                    addLine({right, feet.y}, {left, feet.y}, color);
-                    addLine({left, feet.y}, {left, top}, color);
+                    addLine({left, top}, {right, top}, boxColor);
+                    addLine({right, top}, {right, feet.y}, boxColor);
+                    addLine({right, feet.y}, {left, feet.y}, boxColor);
+                    addLine({left, feet.y}, {left, top}, boxColor);
                 }
                 if (settings.health) {
                     const float health = at<GetFloat>(gameObjects, 0xde20)(target.id);
@@ -708,9 +995,28 @@ void projectTargets(void* camera) {
             Point a, b;
             if (screenPoint(target.bones[index], a) && screenPoint(target.bones[parent], b)) {
                 ++projectedBones;
-                addLine(a, b, boneColors[settings.color]);
+                addLine(a, b, boneColor);
             }
         }
+    }
+    if (settings.confetti) projectPaper(screenPoint, now);
+}
+
+template<class ProjectPoint>
+void projectPaper(ProjectPoint project, DWORD now) {
+    paperCount = 0;
+    for (const auto& burst : effects.bursts) {
+        if (!burst.active || now - burst.start >= Arcade::burstDuration) continue;
+        Point center{}, top{};
+        Vec raised = burst.origin;
+        raised.y += 1;
+        if (!project(burst.origin, center) || !project(raised, top)) continue;
+        const float size = std::clamp(std::abs(center.y - top.y)*.045f, .0014f, .008f);
+        Arcade::particles(burst, now, [&](Vec world, float angle, DWORD color) {
+            Point p{};
+            if (project(world, p) && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1)
+                paper[paperCount++] = {p, size, angle, color};
+        });
     }
 }
 
@@ -756,18 +1062,18 @@ constexpr IconEdge monitorIcon[] = {
     {-8,-7,8,-7}, {8,-7,8,4}, {8,4,-8,4}, {-8,4,-8,-7}, {0,4,0,7}, {-4,7,4,7},
     {-5,0,-2,-3}, {-2,-3,1,1}, {1,1,5,-2},
 };
-struct ItemIcon { const IconEdge* edges; size_t count; DWORD color; };
+struct ItemIcon { const IconEdge* edges; size_t count; };
 constexpr ItemIcon itemIcons[] = {
-    {healthIcon, std::size(healthIcon), 0xff79f6a5},
-    {ammoIcon, std::size(ammoIcon), 0xfff9dc85},
-    {weaponIcon, std::size(weaponIcon), 0xff77d8ff},
-    {explosionIcon, std::size(explosionIcon), 0xffff8b63},
-    {canisterIcon, std::size(canisterIcon), 0xffff8b63},
-    {barrelIcon, std::size(barrelIcon), 0xffffad68},
-    {cylinderIcon, std::size(cylinderIcon), 0xffffb58b},
-    {crateIcon, std::size(crateIcon), 0xffffca86},
-    {tankIcon, std::size(tankIcon), 0xffff9c9a},
-    {monitorIcon, std::size(monitorIcon), 0xffffc0a4},
+    {healthIcon, std::size(healthIcon)},
+    {ammoIcon, std::size(ammoIcon)},
+    {weaponIcon, std::size(weaponIcon)},
+    {explosionIcon, std::size(explosionIcon)},
+    {canisterIcon, std::size(canisterIcon)},
+    {barrelIcon, std::size(barrelIcon)},
+    {cylinderIcon, std::size(cylinderIcon)},
+    {crateIcon, std::size(crateIcon)},
+    {tankIcon, std::size(tankIcon)},
+    {monitorIcon, std::size(monitorIcon)},
 };
 static_assert(std::size(itemIcons) == static_cast<size_t>(Icon::grenade));
 
@@ -812,21 +1118,21 @@ void* weaponTexture(void* device) {
 }
 
 unsigned drawItemIcons(const Viewport& viewport, bool useWeaponTexture) {
-    const float scale = std::clamp(static_cast<float>(viewport.height) / 1000.0f, 0.8f, 1.6f);
+    const float scale = std::clamp(static_cast<float>(viewport.height) / 1000.0f, 0.8f, 1.6f)
+                      * itemIconSizes[settings.itemIconSize].scale;
     unsigned weaponCount = 0;
     for (size_t index = 0; index < itemMarkerCount; ++index) {
         const auto& marker = itemMarkers[index];
         if (hasDetonated(marker.explosive)) continue;
         const float x = static_cast<float>(viewport.x) + marker.position.x * static_cast<float>(viewport.width);
         const float y = static_cast<float>(viewport.y) + marker.position.y * static_cast<float>(viewport.height);
+        const DWORD tint = espPalette[settings.itemColors[static_cast<size_t>(marker.kind)]];
         const bool atlasIcon = marker.icon >= Icon::grenade;
         if (atlasIcon && useWeaponTexture) {
             const float left = x - 20 * scale, right = x + 20 * scale;
             const float top = y - 10 * scale, bottom = y + 10 * scale;
-            addBarRect(left, top, right, bottom, 0xff20242b);
             const unsigned row = static_cast<unsigned>(marker.icon) - static_cast<unsigned>(Icon::grenade);
             const float v1 = row / 18.0f, v2 = (row + 1) / 18.0f;
-            constexpr DWORD tint = 0xffc7efff;
             const WeaponVertex a{left, top, 0, 1, tint, 0, v1}, b{right, top, 0, 1, tint, 1, v1};
             const WeaponVertex c{left, bottom, 0, 1, tint, 0, v2}, d{right, bottom, 0, 1, tint, 1, v2};
             const WeaponVertex quad[] = {a, b, c, c, b, d};
@@ -835,14 +1141,95 @@ unsigned drawItemIcons(const Viewport& viewport, bool useWeaponTexture) {
             continue;
         }
         const auto& glyph = itemIcons[static_cast<size_t>(atlasIcon ? Icon::weapon : marker.icon)];
-        const float radius = 10 * scale;
-        addBarRect(x - radius, y - radius, x + radius, y + radius, 0xff20242b);
         for (size_t edge = 0; edge < glyph.count; ++edge) {
             const auto& v = glyph.edges[edge];
-            addLine({x + v.x1 * scale, y + v.y1 * scale}, {x + v.x2 * scale, y + v.y2 * scale}, glyph.color);
+            addLine({x + v.x1 * scale, y + v.y1 * scale}, {x + v.x2 * scale, y + v.y2 * scale}, tint);
         }
     }
     return weaponCount;
+}
+
+void drawOutlines(void* device, const Viewport& viewport) {
+    using Draw = HRESULT(WINAPI*)(void*, DWORD, UINT, const void*, UINT);
+    const auto draw = vtable<Draw>(device, 72);
+    const float pixel = std::clamp(float(viewport.height) / 1080.0f, 0.8f, 1.6f);
+    const auto stroke = [&](float radius, DWORD color) {
+        std::array<Vertex, 6 * 192> batch;
+        unsigned count = 0;
+        for (const auto& edge : outlineEdges) {
+            const float dx = (edge.b.x - edge.a.x) * viewport.width;
+            const float dy = (edge.b.y - edge.a.y) * viewport.height;
+            const float length = std::sqrt(dx * dx + dy * dy);
+            if (length < 0.01f) continue;
+            const float tx = dx * radius / length, ty = dy * radius / length;
+            const float ax = viewport.x + edge.a.x * viewport.width - tx;
+            const float ay = viewport.y + edge.a.y * viewport.height - ty;
+            const float bx = viewport.x + edge.b.x * viewport.width + tx;
+            const float by = viewport.y + edge.b.y * viewport.height + ty;
+            const Vertex a{ax - ty, ay + tx, 0, 1, color}, b{ax + ty, ay - tx, 0, 1, color};
+            const Vertex c{bx - ty, by + tx, 0, 1, color}, d{bx + ty, by - tx, 0, 1, color};
+            for (const auto& vertex : {a, b, c, c, b, d}) batch[count++] = vertex;
+            if (count == batch.size()) {
+                draw(device, 4, count / 3, batch.data(), sizeof(Vertex));
+                count = 0;
+            }
+        }
+        if (count) draw(device, 4, count / 3, batch.data(), sizeof(Vertex));
+    };
+    stroke(1.65f * pixel, 0xff191b20);
+    stroke(0.9f * pixel, settings.enemyColor(EnemyEsp::outline, espPalette[settings.baseColor]));
+}
+
+void drawWeaponIcons(void* device, void* atlas, unsigned weaponCount) {
+    using State = HRESULT(WINAPI*)(void*, DWORD);
+    using StateValue = HRESULT(WINAPI*)(void*, DWORD, DWORD);
+    using Stage = HRESULT(WINAPI*)(void*, DWORD, DWORD, DWORD);
+    using SetTexture = HRESULT(WINAPI*)(void*, DWORD, void*);
+    using Draw = HRESULT(WINAPI*)(void*, DWORD, UINT, const void*, UINT);
+    const auto stage = vtable<Stage>(device, 63);
+    const auto renderState = vtable<StateValue>(device, 50);
+    vtable<State>(device, 76)(device, 0x144); // D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1
+    vtable<SetTexture>(device, 61)(device, 0, atlas);
+    stage(device, 0, 1, 4); // COLOROP = MODULATE
+    stage(device, 0, 2, 2); // COLORARG1 = TEXTURE
+    stage(device, 0, 3, 0); // COLORARG2 = DIFFUSE
+    stage(device, 0, 5, 2); // ALPHAARG1 = TEXTURE
+    stage(device, 0, 11, 0); // TEXCOORDINDEX
+    stage(device, 0, 13, 3); // ADDRESSU = CLAMP
+    stage(device, 0, 14, 3); // ADDRESSV = CLAMP
+    stage(device, 0, 16, 2); // MAGFILTER = LINEAR
+    stage(device, 0, 17, 2); // MINFILTER = LINEAR
+    stage(device, 0, 24, 0); // TEXTURETRANSFORMFLAGS = DISABLE
+    renderState(device, 19, 5); // D3DBLEND_SRCALPHA
+    renderState(device, 20, 6); // D3DBLEND_INVSRCALPHA
+    renderState(device, 171, 1); // D3DBLENDOP_ADD
+    renderState(device, 27, 1);
+    vtable<Draw>(device, 72)(device, 4, weaponCount / 3, weaponVertices.data(), sizeof(WeaponVertex));
+    renderState(device, 27, 0);
+    stage(device, 0, 1, 2); // COLOROP = SELECTARG1
+}
+
+void drawPaper(void* device, const Viewport& vp) {
+    using Draw = HRESULT(WINAPI*)(void*, DWORD, UINT, const void*, UINT);
+    static std::vector<Vertex> batch;
+    batch.clear();
+    batch.reserve(Arcade::burstLimit*Arcade::piecesPerBurst*6);
+    const auto quad = [&](Point a, Point b, Point c, Point d, DWORD color) {
+        for (auto p : {a,b,c,c,b,d}) batch.push_back({p.x, p.y, 0, 1, color});
+    };
+    const auto strip = [&](float x, float y, float length, float halfWidth, float angle, DWORD color) {
+        const float cosine = std::cos(angle), sine = std::sin(angle);
+        const float dx = cosine*length, dy = sine*length, sx = -sine*halfWidth, sy = cosine*halfWidth;
+        quad({x-dx-sx,y-dy-sy}, {x+dx-sx,y+dy-sy}, {x-dx+sx,y-dy+sy}, {x+dx+sx,y+dy+sy}, color);
+    };
+    for (unsigned i = 0; i < paperCount; ++i) {
+        const auto& piece = paper[i];
+        const float size = vp.height * piece.size;
+        strip(vp.x + vp.width*piece.position.x, vp.y + vp.height*piece.position.y,
+              size, size*.39f, piece.angle, piece.color);
+    }
+    if (!batch.empty())
+        vtable<Draw>(device, 72)(device, 4, static_cast<UINT>(batch.size()/3), batch.data(), sizeof(Vertex));
 }
 
 void drawOverlay(void* device, unsigned width, unsigned height) {
@@ -862,7 +1249,9 @@ void drawOverlay(void* device, unsigned width, unsigned height) {
     DWORD saved = 0;
     if (FAILED(vtable<CreateState>(device, 57)(device, 1, &saved))) return; // D3DSBT_ALL
     if (SUCCEEDED(vtable<Call>(device, 34)(device))) {
-        const auto overlayViewport = menuOpen || itemMarkerCount ? full : vp;
+        const DWORD now = GetTickCount();
+        const bool hasEffects = showsEffects(now);
+        const auto overlayViewport = menuOpen || itemMarkerCount || hasEffects ? full : vp;
         vtable<SetViewport>(device, 40)(device, &overlayViewport);
         auto renderState = vtable<StateValue>(device, 50);
         auto stage = vtable<Stage>(device, 63);
@@ -883,6 +1272,15 @@ void drawOverlay(void* device, unsigned width, unsigned height) {
         stage(device, 0, 4, 2); // ALPHAOP = SELECTARG1
         stage(device, 0, 5, 0); // ALPHAARG1 = DIFFUSE
         stage(device, 1, 1, 1); // COLOROP = DISABLE
+        if (hasEffects) {
+            renderState(device, 27, 1); // ALPHABLENDENABLE
+            renderState(device, 19, 5); // SRCALPHA
+            renderState(device, 20, 6); // INVSRCALPHA
+            renderState(device, 171, 1); // BLENDOP_ADD
+            drawPaper(device, vp);
+            renderState(device, 27, 0);
+        }
+        if (settings.outline && !outlineEdges.empty()) drawOutlines(device, vp);
         const auto toViewport = [&vp](Vertex* vertices, unsigned count) {
             for (unsigned index = 0; index < count; ++index) {
                 vertices[index].x = static_cast<float>(vp.x) + vertices[index].x * static_cast<float>(vp.width);
@@ -897,26 +1295,7 @@ void drawOverlay(void* device, unsigned width, unsigned height) {
             device, 4, barVertices / 3, healthVertices.data(), sizeof(Vertex)) : S_OK;
         const auto status = lineVertices ?
             vtable<Draw>(device, 72)(device, 2, lineVertices / 2, lines.data(), sizeof(Vertex)) : S_OK;
-        if (weaponCount) {
-            vtable<State>(device, 76)(device, 0x144); // D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1
-            vtable<SetTexture>(device, 61)(device, 0, atlas);
-            stage(device, 0, 1, 4); // COLOROP = MODULATE
-            stage(device, 0, 2, 2); // COLORARG1 = TEXTURE
-            stage(device, 0, 3, 0); // COLORARG2 = DIFFUSE
-            stage(device, 0, 5, 2); // ALPHAARG1 = TEXTURE
-            stage(device, 0, 11, 0); // TEXCOORDINDEX
-            stage(device, 0, 13, 3); // ADDRESSU = CLAMP
-            stage(device, 0, 14, 3); // ADDRESSV = CLAMP
-            stage(device, 0, 16, 2); // MAGFILTER = LINEAR
-            stage(device, 0, 17, 2); // MINFILTER = LINEAR
-            stage(device, 0, 24, 0); // TEXTURETRANSFORMFLAGS = DISABLE
-            renderState(device, 19, 5); // D3DBLEND_SRCALPHA
-            renderState(device, 20, 6); // D3DBLEND_INVSRCALPHA
-            renderState(device, 27, 1);
-            vtable<Draw>(device, 72)(device, 4, weaponCount / 3, weaponVertices.data(), sizeof(WeaponVertex));
-            renderState(device, 27, 0);
-            stage(device, 0, 1, 2); // COLOROP = SELECTARG1
-        }
+        if (weaponCount) drawWeaponIcons(device, atlas, weaponCount);
         if (menuOpen) {
             const float scale = std::clamp(static_cast<float>(height) / 750.0f, 0.65f, 1.4f);
             const float x = (static_cast<float>(width) - AssistPanel::width * scale) * 0.5f;
@@ -978,14 +1357,18 @@ void drawOverlay(void* device, unsigned width, unsigned height) {
     vtable<State>(device, 56)(device, saved);
 }
 
-int distanceForRow(int row) {
-    return row == AssistPanel::enemyRangeRow ? settings.espDistance : settings.itemDistance;
-}
-
-void setEspDistance(int row, int step) {
+void setRangeFromCursor(int row, float x) {
+    const int step = AssistPanel::rangeStepAt(row, x);
+    if (row == AssistPanel::playerScaleRow) {
+        if (settings.playerPercent != step) {
+            settings.playerPercent = step;
+            writeSetting(profilePath, L"PlayerScalePercent", step);
+            panel.invalidate();
+        }
+        return;
+    }
     const bool enemies = row == AssistPanel::enemyRangeRow;
     int& current = enemies ? settings.espDistance : settings.itemDistance;
-    step = std::clamp(step, 0, lastEspDistance);
     if (step == current) return;
     current = step;
     writeSetting(profilePath, enemies ? L"ESPDistance" : L"ESPItemDistance", step);
@@ -998,42 +1381,80 @@ void setEspDistance(int row, int step) {
     }
 }
 
-void changeMenuRow(int row) {
-    const auto toggleItem = [](bool& enabled, const wchar_t* name) {
+void changeMenuRow(int row, float x) {
+    if (row == AssistPanel::baseColorRow) {
+        const int swatch = AssistPanel::swatchAt(x);
+        if (swatch >= 0 && swatch != settings.baseColor) {
+            settings.baseColor = swatch;
+            writeSetting(profilePath, L"BaseEnemyColor", swatch);
+            panel.invalidate();
+        }
+        return;
+    }
+    const bool enemy = AssistPanel::enemyColorRow(row);
+    if ((enemy && x >= AssistPanel::autoLeft) || (AssistPanel::categoryRow(row) && x >= AssistPanel::paletteLeft)) {
+        if (x >= AssistPanel::paletteRight) return;
+        const int swatch = x < AssistPanel::paletteLeft ? EnemyEsp::automatic : AssistPanel::swatchAt(x);
+        const int index = enemy ? row : row - AssistPanel::painkillerRow;
+        int& choice = enemy ? settings.enemyColors[index] : settings.itemColors[index];
+        if (choice != swatch) {
+            choice = swatch;
+            writeSetting(profilePath, enemy ? EnemyEsp::colorKeys[index] : itemColorKeys[index], choice);
+            panel.invalidate();
+        }
+        return;
+    }
+    const auto toggle = [](bool& enabled, const wchar_t* name) {
         enabled = !enabled;
         writeSetting(profilePath, name, enabled);
     };
     switch (row) {
-    case AssistPanel::painkillerRow: toggleItem(settings.painkillers, L"ESPPainkillers"); break;
-    case AssistPanel::ammoRow: toggleItem(settings.ammo, L"ESPAmmo"); break;
-    case AssistPanel::weaponRow: toggleItem(settings.weapons, L"ESPWeapons"); break;
-    case AssistPanel::explosiveRow: toggleItem(settings.explosives, L"ESPExplosives"); break;
-    case 0:
+    case EnemyEsp::outline: toggle(settings.outline, L"ESPOutline"); break;
+    case AssistPanel::painkillerRow: toggle(settings.painkillers, L"ESPPainkillers"); break;
+    case AssistPanel::ammoRow: toggle(settings.ammo, L"ESPAmmo"); break;
+    case AssistPanel::weaponRow: toggle(settings.weapons, L"ESPWeapons"); break;
+    case AssistPanel::explosiveRow: toggle(settings.explosives, L"ESPExplosives"); break;
+    case AssistPanel::noReloadRow: toggle(settings.noReload, L"NoReload"); break;
+    case AssistPanel::infiniteAmmoRow: toggle(settings.infiniteAmmo, L"InfiniteAmmo"); break;
+    case AssistPanel::autoHealRow: toggle(settings.autoHeal, L"AutoHeal"); break;
+    case AssistPanel::confettiRow:
+        toggle(settings.confetti, L"Confetti");
+        effects.bursts = {};
+        paperCount = 0;
+        break;
+    case AssistPanel::bigHeadsRow: toggle(settings.bigHeads, L"BigHeads"); break;
+    case AssistPanel::miniPlayerRow:
+        toggle(settings.miniPlayer, L"MiniPlayer");
+        if (!settings.miniPlayer) {
+            MiniPlayer::reset(playerCharacter);
+            restoreHeldWeapons();
+        }
+        break;
+    case AssistPanel::iconSizeRow:
+        settings.itemIconSize = (settings.itemIconSize + 1) % static_cast<int>(std::size(itemIconSizes));
+        writeSetting(profilePath, L"ItemIconSize", settings.itemIconSize);
+        break;
+    case EnemyEsp::box:
         settings.boxes = !settings.boxes;
         writeSetting(profilePath, L"ESPBoxes", settings.boxes);
         log(settings.boxes ? "Boxes on\r\n" : "Boxes off\r\n");
         break;
-    case 1:
+    case EnemyEsp::bones:
         settings.skeleton = !settings.skeleton;
         writeSetting(profilePath, L"ESPSkeleton", settings.skeleton);
         log(settings.skeleton ? "Skeleton on\r\n" : "Skeleton off\r\n");
         break;
-    case 2:
+    case EnemyEsp::head:
         settings.head = !settings.head;
         writeSetting(profilePath, L"ESPHead", settings.head);
         log(settings.head ? "Head marker on\r\n" : "Head marker off\r\n");
         break;
-    case 3:
+    case AssistPanel::spreadRow:
         settings.noSpread = !settings.noSpread;
         writeSetting(profilePath, L"NoSpread", settings.noSpread);
         log(settings.noSpread ? "No spread on\r\n" : "No spread off\r\n");
         break;
-    case 4:
-        settings.color = (settings.color + 1) % 3;
-        writeSetting(profilePath, L"Color", settings.color);
-        log("ESP color changed\r\n");
-        break;
-    case 5:
+    case EnemyEsp::health:
         settings.health = !settings.health;
         writeSetting(profilePath, L"ESPHealth", settings.health);
         break;
@@ -1099,25 +1520,24 @@ void updateMenu() {
         mouseClicked = false;
         draggedRangeRow = -1;
         mouseDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        if (AssistPanel::isRangeRow(menuRow)) {
-            menuCursor = {float(AssistPanel::rangePosition(distanceForRow(menuRow))),
-                          float(AssistPanel::rangeTrack(menuRow))};
+        if (menuOpen) {
+            settings = readSettings(profilePath);
+            menuRow = AssistPanel::hitRow(menuTab, menuCursor.x, menuCursor.y);
+            panel.invalidate();
         } else {
-            menuCursor = {float(AssistPanel::width / 2),
-                          float(AssistPanel::rowTop(AssistPanel::firstRow(menuTab)) + 16)};
+            panel.clear();
         }
-        if (!menuOpen) panel.clear();
         log(menuOpen ? "Menu open\r\n" : "Menu closed\r\n");
     }
     if (!menuOpen) return;
     if (mouseClicked) {
         mouseClicked = false;
         if (AssistPanel::overTabs(menuCursor.x, menuCursor.y)) {
-            menuTab = menuCursor.x < AssistPanel::tabDivider ? AssistPanel::Tab::enemies : AssistPanel::Tab::items;
+            menuTab = AssistPanel::tabAt(menuCursor.x);
             menuRow = -1;
             draggedRangeRow = -1;
             panel.invalidate();
-            log(menuTab == AssistPanel::Tab::enemies ? "Enemy tab selected\r\n" : "Item tab selected\r\n");
+            log("Menu tab selected\r\n");
             return;
         }
         const int row = AssistPanel::hitRow(menuTab, menuCursor.x, menuCursor.y);
@@ -1126,19 +1546,20 @@ void updateMenu() {
             panel.invalidate();
             if (menuCursor.y >= AssistPanel::rangeTrack(row) - 15) {
                 draggedRangeRow = row;
-                setEspDistance(row, AssistPanel::rangeStepAt(menuCursor.x));
+                setRangeFromCursor(row, menuCursor.x);
             }
         } else if (row >= 0) {
-            changeMenuRow(row);
+            changeMenuRow(row, menuCursor.x);
         }
     }
     if (draggedRangeRow >= 0) {
-        if (mouseDown) setEspDistance(draggedRangeRow, AssistPanel::rangeStepAt(menuCursor.x));
+        if (mouseDown) setRangeFromCursor(draggedRangeRow, menuCursor.x);
         else draggedRangeRow = -1;
     }
 }
 
 void __fastcall swapBuffer(void* driver, void*, const RECT* rect) {
+    if (heldPoses[0].mesh || heldPoses[1].mesh) restoreHeldWeapons();
     const HMODULE driverModule = GetModuleHandleW(L"e2_d3d8_driver_mfc.dll");
     if (driverModule && vtable<SwapBuffer>(driver, 0x58 / 4) == at<SwapBuffer>(driverModule, 0x1ff60)) {
         updateMenu();
@@ -1155,7 +1576,8 @@ void __fastcall swapBuffer(void* driver, void*, const RECT* rect) {
                     lastHeight = height;
                 }
             }
-            if (width && height && (menuOpen || (espActive() && (lineVertices || barVertices || itemMarkerCount)))) {
+            const bool drawEsp = espActive() && (lineVertices || barVertices || itemMarkerCount || !outlineEdges.empty());
+            if (width && height && (menuOpen || drawEsp || showsEffects(GetTickCount()))) {
                 if (!espActive()) {
                     lineVertices = barVertices = 0;
                     itemMarkerCount = 0;
@@ -1165,7 +1587,9 @@ void __fastcall swapBuffer(void* driver, void*, const RECT* rect) {
         }
     }
     lineVertices = barVertices = 0;
+    outlineEdges.clear();
     itemMarkerCount = 0;
+    paperCount = 0;
     originalSwap(driver, rect);
 }
 
@@ -1238,10 +1662,18 @@ void* __fastcall firstScene(void* self, void*) {
 }
 
 struct ImportChange {
-    void** slot;
+    void* slot;
     void* original;
     void* replacement;
 };
+// These three RU call sites request the two weapon grips and the line-of-fire bone.
+// Redirect only their relative operands. Level scripting and other bones use the native poses.
+ImportChange miniGunBoneCall(size_t offset) {
+    auto* entry = at<Byte*>(gameObjects,offset);
+    const auto next = reinterpret_cast<std::uintptr_t>(entry+5);
+    return {entry+1, reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(at<void*>(gameObjects,0x38920))-next),
+            reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&weaponBone)-next)};
+}
 template<class Function, class Hook>
 ImportChange change(HMODULE module, size_t offset, Function& original, Hook replacement) {
     auto** slot = at<void**>(module, offset);
@@ -1276,7 +1708,21 @@ extern "C" DWORD WINAPI Initialize(void* options) {
         *at<void**>(gameObjects, 0x1218b0) != at<void*>(gameObjects, 0x98a00) ||
         *at<void**>(gameObjects, 0x1218bc) != at<void*>(gameObjects, 0x992f0) ||
         *at<void**>(gameObjects, 0x1218d0) != at<void*>(gameObjects, 0x98680)) return 0;
+    const auto driver = GetModuleHandleW(L"e2_d3d8_driver_mfc.dll");
+    if (!driver || *at<void**>(driver, 0x5838c) != at<void*>(graphics, 0x63e0) ||
+        *at<void**>(gameObjects, 0x120aa0) != at<void*>(gameObjects, 0x7d900)) return 0;
+    if (*at<void**>(gameObjects, 0x11aa5c) != at<void*>(physics, 0xf3f0) ||
+        *at<void**>(gameObjects, 0x11e72c) != at<void*>(gameObjects, 0xda90) ||
+        *at<void**>(gameObjects, 0x11e730) != at<void*>(gameObjects, 0xdaa0) ||
+        *at<void**>(gameObjects, 0x11e734) != at<void*>(gameObjects, 0xdab0)) return 0;
     const ImportChange changes[] = {
+        miniGunBoneCall(0x45167), miniGunBoneCall(0x4518d), miniGunBoneCall(0x38d9a),
+        change(gameObjects, 0x11aa5c, MiniPlayer::originalBone, &MiniPlayer::updateBone),
+        change(gameObjects, 0x11e72c, MiniPlayer::originalCamera[0], &MiniPlayer::cameraPoint<0>),
+        change(gameObjects, 0x11e730, MiniPlayer::originalCamera[1], &MiniPlayer::cameraPoint<1>),
+        change(gameObjects, 0x11e734, MiniPlayer::originalCamera[2], &MiniPlayer::cameraPoint<2>),
+        change(driver, 0x5838c, originalPalette, &renderPalette),
+        change(gameObjects, 0x120aa0, originalRenderWeapon, &renderHeldWeapon),
         change(input, 0xa94c, originalMouseUpdate, &updateMouse),
         change(exe, 0xe4a30, originalPost, &postPhysics),
         change(exe, 0xe4a34, originalWeapons, &updateWeapons),
@@ -1293,7 +1739,8 @@ extern "C" DWORD WINAPI Initialize(void* options) {
     size_t applied = 0;
     while (applied < std::size(changes)) {
         const auto& patch = changes[applied];
-        if (!writeMemory(patch.slot, &patch.replacement, sizeof(void*))) break;
+        if (std::memcmp(patch.slot, &patch.original, sizeof(void*)) ||
+            !writeMemory(patch.slot, &patch.replacement, sizeof(void*))) break;
         ++applied;
     }
     if (applied != std::size(changes) || !installRuntimeHooks()) {

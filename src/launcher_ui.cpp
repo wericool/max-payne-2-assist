@@ -6,7 +6,7 @@
 #include "launcher_ui.hpp"
 
 namespace {
-enum ControlId { ResolutionId = 100, DisplayId, BoxesId, SpreadId, ColorId, PlayId, BonesId, HeadId, TrainerId, InstallFixId, HealthId };
+enum ControlId { ResolutionId = 100, DisplayId, PlayId = 105, TrainerId = 108, InstallFixId };
 constexpr UINT launchFinished = WM_APP + 1, trainerStatusChanged = WM_APP + 2, installFinished = WM_APP + 3;
 constexpr COLORREF background = RGB(23, 26, 31);
 constexpr COLORREF surface = RGB(34, 39, 46);
@@ -19,7 +19,7 @@ struct Launcher {
     LaunchGame launch;
     InstallFix install;
     wchar_t profile[MAX_PATH]{};
-    HWND window{}, resolution{}, display{}, boxes{}, bones{}, head{}, health{}, spread{}, color{}, play{}, trainer{}, installFix{}, status{};
+    HWND window{}, resolution{}, display{}, play{}, trainer{}, installFix{}, status{};
     HANDLE cancel{};
     HFONT body{}, title{}, section{};
     HBRUSH backdrop{}, inputBackground{};
@@ -71,32 +71,17 @@ void createControls(Launcher& ui) {
 
     ui.installFix = control(ui, L"BUTTON", L"Установить Widescreen Fix", BS_OWNERDRAW | WS_TABSTOP,
                             32, 210, 424, 38, InstallFixId, ui.section);
-    control(ui, L"STATIC", L"Настройки чита", 0, 32, 279, 200, 26, 0, ui.section);
-    auto toggle = [&](const wchar_t* text, int x, int y, int width, int id, bool checked) {
-        HWND handle = control(ui, L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP, x, y, width, 27, id);
-        SendMessageW(handle, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
-        return handle;
-    };
-    ui.boxes = toggle(L"Рамки", 32, 315, 140, BoxesId, saved.boxes);
-    ui.bones = toggle(L"Кости", 173, 315, 105, BonesId, saved.skeleton);
-    ui.head = toggle(L"Хитбокс головы", 292, 315, 164, HeadId, saved.head);
-    ui.health = toggle(L"Полоска здоровья", 32, 350, 201, HealthId, saved.health);
-    ui.spread = toggle(L"Отключить разброс", 32, 387, 201, SpreadId, saved.noSpread);
-    control(ui, L"STATIC", L"Цвет подсветки", 0, 255, 353, 200, 21);
-    ui.color = control(ui, L"COMBOBOX", L"", comboStyle, 255, 377, 201, 150, ColorId);
 
     const wchar_t* resolutionItems[] = {L"3440 × 1440 (21:9)", L"2560 × 1080 (21:9)", L"1920 × 1080 (16:9)"};
     const wchar_t* displayItems[] = {L"Окно без рамки", L"Окно с рамкой", L"Полный экран"};
-    const wchar_t* colorItems[] = {L"Красный", L"Бирюзовый", L"Жёлтый"};
     fillCombo(ui.resolution, resolutionItems, std::size(resolutionItems), saved.resolution);
     fillCombo(ui.display, displayItems, std::size(displayItems), saved.displayMode);
-    fillCombo(ui.color, colorItems, std::size(colorItems), saved.color);
-    control(ui, L"STATIC", L"Insert — открыть или закрыть меню в игре", 0, 32, 426, 430, 25);
+    control(ui, L"STATIC", L"Insert — открыть или закрыть меню в игре", 0, 32, 272, 430, 25);
     ui.play = control(ui, L"BUTTON", L"Играть через Steam", BS_OWNERDRAW | WS_TABSTOP,
-                      32, 469, 209, 46, PlayId, ui.section);
+                      32, 311, 209, 46, PlayId, ui.section);
     ui.trainer = control(ui, L"BUTTON", L"Ждать запуска", BS_OWNERDRAW | WS_TABSTOP,
-                         254, 469, 202, 46, TrainerId, ui.section);
-    ui.status = control(ui, L"STATIC", L"", 0, 32, 532, 424, 46);
+                         254, 311, 202, 46, TrainerId, ui.section);
+    ui.status = control(ui, L"STATIC", L"", 0, 32, 374, 424, 46);
     SetFocus(ui.play);
 }
 
@@ -153,17 +138,11 @@ void submit(Launcher& ui, bool trainer) {
         if (trainer && ui.cancel) SetEvent(ui.cancel);
         return;
     }
-    const auto checked = [](HWND field) { return SendMessageW(field, BM_GETCHECK, 0, 0) == BST_CHECKED; };
-    const AssistSettings settings{selected(ui.resolution), selected(ui.display), checked(ui.boxes),
-        checked(ui.bones), checked(ui.head), checked(ui.health), checked(ui.spread), selected(ui.color)};
+    auto settings = readSettings(ui.profile);
+    settings.resolution = selected(ui.resolution);
+    settings.displayMode = selected(ui.display);
     const bool saved = writeSetting(ui.profile, L"Resolution", settings.resolution) &&
-        writeSetting(ui.profile, L"DisplayMode", settings.displayMode) &&
-        writeSetting(ui.profile, L"ESPBoxes", settings.boxes) &&
-        writeSetting(ui.profile, L"ESPSkeleton", settings.skeleton) &&
-        writeSetting(ui.profile, L"ESPHead", settings.head) &&
-        writeSetting(ui.profile, L"ESPHealth", settings.health) &&
-        writeSetting(ui.profile, L"NoSpread", settings.noSpread) &&
-        writeSetting(ui.profile, L"Color", settings.color);
+        writeSetting(ui.profile, L"DisplayMode", settings.displayMode);
     if (!saved) {
         SetWindowTextW(ui.status, L"Не удалось сохранить настройки рядом с запускатором.");
         return;
@@ -335,7 +314,7 @@ int showLauncher(HINSTANCE instance, LaunchGame launch, InstallFix install) {
 
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     const UINT dpi = GetDpiForSystem();
-    RECT frame{0, 0, MulDiv(488, dpi, 96), MulDiv(592, dpi, 96)};
+    RECT frame{0, 0, MulDiv(488, dpi, 96), MulDiv(434, dpi, 96)};
     AdjustWindowRectExForDpi(&frame, style, FALSE, 0, dpi);
     const int width = frame.right - frame.left, height = frame.bottom - frame.top;
     RECT work{};
